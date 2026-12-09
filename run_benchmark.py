@@ -8,6 +8,11 @@ from pathlib import Path
 
 from collect_stats import parse_iperf, parse_ping
 
+PATH_PORTS = {
+    "A": "s1-eth4",
+    "B": "s1-eth5",
+}
+
 
 def run_cmd(cmd, check: bool = True):
     use_shell = isinstance(cmd, str)
@@ -18,7 +23,7 @@ def run_cmd(cmd, check: bool = True):
     return res
 
 
-def setup_qos_queues(port: str = "s1-eth4"):
+def setup_qos_queues(port: str):
     run_cmd(["ovs-vsctl", "--if-exists", "clear", "Port", port, "qos"], check=False)
     cmd = [
         "ovs-vsctl",
@@ -35,17 +40,18 @@ def setup_qos_queues(port: str = "s1-eth4"):
 def main():
     parser = argparse.ArgumentParser(description="Run slice traffic & collect stats automatically")
     parser.add_argument("--mode", required=True, choices=["baseline", "static", "dynamic"])
+    parser.add_argument("--path", default="B", choices=["A", "B"], help="Path to observe/configure QoS on (default: B)")
     parser.add_argument("--ctrl-ip", default="127.0.0.1")
     parser.add_argument("--ctrl-port", type=int, default=6633)
     parser.add_argument("--bw-a", type=float, default=10.0)
     parser.add_argument("--bw-b", type=float, default=20.0)
     parser.add_argument("--duration", type=int, default=8)
     parser.add_argument("--out-dir", default="/tmp")
-    parser.add_argument("--ctrl-log", default="", help="Optional controller log file for utilization plot")
     parser.add_argument("--save-data", default="", help="Optional output data path (default: <mode>_results.json)")
     parser.add_argument("--plot-out", default="", help="Optional output plot path (default: <mode>_plot.png)")
     args = parser.parse_args()
 
+    observed_port = PATH_PORTS[args.path]
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     prefix = f"{args.mode}_"
@@ -95,7 +101,7 @@ def main():
 
     time.sleep(2.0)
     if args.mode != "baseline":
-        setup_qos_queues("s1-eth4")
+        setup_qos_queues(observed_port)
 
     mn_proc.communicate(input=mn_script.read_text())
 
@@ -106,7 +112,7 @@ def main():
             break
         time.sleep(0.5)
 
-    print(f"\n=== Results for mode='{args.mode}' ===")
+    print(f"\n=== Results for mode='{args.mode}' (Observed Path {args.path}: {observed_port}) ===")
     print("Critical Ping :", parse_ping(ping_log) or "No data / empty log")
     print("Critical iperf:", parse_iperf(crit_log) or "No data / empty log")
     print("Video iperf   :", parse_iperf(vid_log) or "No data / empty log")
@@ -122,10 +128,12 @@ def main():
     plot_path = args.plot_out or f"{args.mode}_plot.png"
 
     plot_cmd = [
-        "python3",
+        "/home/storm1827/ryu-venv/bin/python",
         "/home/storm1827/sdn-slicing/plot_stats.py",
         "--mode",
         args.mode,
+        "--path",
+        args.path,
         "--log-dir",
         str(out_dir),
         "--prefix",

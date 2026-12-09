@@ -9,6 +9,11 @@ from pathlib import Path
 
 from collect_stats import parse_iperf, parse_ping
 
+PATH_PORTS = {
+    "A": "s1-eth4",
+    "B": "s1-eth5",
+}
+
 
 def parse_iperf_intervals(path: Path):
     """Extract per-second throughput (Mbps) and jitter (ms) from an iperf3 log."""
@@ -62,7 +67,7 @@ def _to_float_or_none(val):
         return None
 
 
-def build_summary_record(mode: str, log_dir: Path, prefix: str = ""):
+def build_summary_record(mode: str, log_dir: Path, prefix: str = "", observed_path: str = "B"):
     p = prefix if prefix else f"{mode}_"
     ping_data = parse_ping(log_dir / f"{p}ping_critical.txt") or {}
     crit_data = parse_iperf(log_dir / f"{p}iperf_critical.txt") or {}
@@ -71,6 +76,8 @@ def build_summary_record(mode: str, log_dir: Path, prefix: str = ""):
 
     return {
         "mode": mode,
+        "observed_path": observed_path,
+        "observed_port": PATH_PORTS.get(observed_path, "s1-eth5"),
         "critical_bitrate": crit_data.get("bitrate", "N/A"),
         "critical_mbps": _to_mbps(crit_data.get("bitrate", "")),
         "video_bitrate": vid_data.get("bitrate", "N/A"),
@@ -106,6 +113,12 @@ def save_data(record: dict, out_file: Path):
         out_file.write_text(json.dumps(record, indent=2))
 
 
+def _path_tag(record: dict) -> str:
+    path_id = record.get("observed_path", "B")
+    port = record.get("observed_port", PATH_PORTS.get(path_id, "s1-eth5"))
+    return f"{record['mode']}, Path {path_id} / {port}"
+
+
 def _plot_throughput(record: dict, out_path: Path, plt):
     fig, ax = plt.subplots(figsize=(8, 4.5))
     has_data = False
@@ -119,7 +132,7 @@ def _plot_throughput(record: dict, out_path: Path, plt):
             ax.plot([p["t_end"] for p in pts], [p["mbps"] for p in pts], marker="o", label=label)
             has_data = True
 
-    ax.set_title(f"Slice Throughput Over Time ({record['mode']})")
+    ax.set_title(f"Slice Throughput Over Time ({_path_tag(record)})")
     ax.set_xlabel("Time (s)")
     ax.set_ylabel("Throughput (Mbps)")
     ax.grid(True, alpha=0.3)
@@ -148,9 +161,8 @@ def _plot_jitter(record: dict, out_path: Path, plt):
     else:
         jit_val = _to_float_or_none(record.get("video_jitter_ms")) or 0.0
         ax.bar(["Video Jitter"], [jit_val], color="tab:purple", width=0.4)
-        ax.set_ylabel("Jitter (ms)")
 
-    ax.set_title(f"Video Slice Jitter ({record['mode']})")
+    ax.set_title(f"Video Slice Jitter ({_path_tag(record)})")
     ax.set_ylabel("Jitter (ms)")
     ax.grid(True, alpha=0.3)
     plt.tight_layout()
@@ -176,7 +188,7 @@ def _plot_packet_loss(record: dict, out_path: Path, plt):
             fontsize=10,
         )
 
-    ax.set_title(f"Packet Loss ({record['mode']})")
+    ax.set_title(f"Packet Loss ({_path_tag(record)})")
     ax.set_ylabel("Packet Loss (%)")
     ax.set_ylim(0, max(105.0, max(values) * 1.2))
     ax.grid(True, axis="y", alpha=0.3)
@@ -204,13 +216,14 @@ def _plot_latency(record: dict, out_path: Path, plt):
             fontsize=9,
         )
 
-    ax.set_title(f"Critical Slice RTT Latency ({record['mode']})")
+    ax.set_title(f"Critical Slice RTT Latency ({_path_tag(record)})")
     ax.set_ylabel("Latency (ms)")
     ax.set_ylim(0, max(10.0, max(values) * 1.2))
     ax.grid(True, axis="y", alpha=0.3)
     plt.tight_layout()
     plt.savefig(out_path, dpi=150)
     plt.close(fig)
+
 
 def generate_plots(record: dict, plot_prefix_or_file: Path):
     try:
@@ -220,7 +233,6 @@ def generate_plots(record: dict, plot_prefix_or_file: Path):
         return []
 
     plot_prefix_or_file.parent.mkdir(parents=True, exist_ok=True)
-    # If user passes e.g. "dynamic_plot.png" or "dynamic", strip trailing "_plot" or suffix to build clean filenames
     stem = plot_prefix_or_file.stem
     if stem.endswith("_plot"):
         stem = stem[: -len("_plot")]
@@ -241,6 +253,7 @@ def generate_plots(record: dict, plot_prefix_or_file: Path):
 def main():
     parser = argparse.ArgumentParser(description="Save slicing stats and generate individual plots")
     parser.add_argument("--mode", required=True, choices=["baseline", "static", "dynamic"])
+    parser.add_argument("--path", default="B", choices=["A", "B"], help="Observed path label (default: B)")
     parser.add_argument("--log-dir", default="/tmp", help="Directory containing ping/iperf logs")
     parser.add_argument("--prefix", default="", help="Log file prefix (defaults to '<mode>_')")
     parser.add_argument("--save-data", default="", help="Output file path (default: <mode>_results.json)")
@@ -254,6 +267,7 @@ def main():
         mode=args.mode,
         log_dir=Path(args.log_dir),
         prefix=args.prefix,
+        observed_path=args.path,
     )
 
     save_data(record, save_path)
