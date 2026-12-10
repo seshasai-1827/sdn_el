@@ -2,58 +2,58 @@
   "mode": "dynamic",
   "observed_path": "B",
   "observed_port": "s1-eth5",
-  "critical_bitrate": "529 Kbits/sec",
-  "critical_mbps": 0.529,
-  "video_bitrate": "6.62 Mbits/sec",
-  "video_mbps": 6.62,
-  "video_jitter_ms": "0.000",
-  "video_udp_loss_pct": "0",
-  "iot_bitrate": "669 Kbits/sec",
-  "iot_mbps": 0.669,
-  "ping_loss_pct": "40",
-  "rtt_min_ms": "16.551",
-  "rtt_avg_ms": "387.665",
-  "rtt_max_ms": "622.999",
+  "critical_bitrate": "975 Kbits/sec",
+  "critical_mbps": 0.975,
+  "video_bitrate": "7.57 Mbits/sec",
+  "video_mbps": 7.57,
+  "video_jitter_ms": "0.557",
+  "video_udp_loss_pct": "1.4",
+  "iot_bitrate": "979 Kbits/sec",
+  "iot_mbps": 0.979,
+  "ping_loss_pct": "0",
+  "rtt_min_ms": "14.617",
+  "rtt_avg_ms": "541.837",
+  "rtt_max_ms": "846.151",
   "intervals": {
     "critical": [
       {
         "t_end": 1.0,
-        "mbps": 3.66,
+        "mbps": 4.44,
         "jitter_ms": null
       },
       {
         "t_end": 2.0,
-        "mbps": 1.04,
+        "mbps": 1.56,
         "jitter_ms": null
       },
       {
         "t_end": 3.0,
-        "mbps": 1.04,
+        "mbps": 0.0,
         "jitter_ms": null
       },
       {
         "t_end": 4.0,
-        "mbps": 0.0,
+        "mbps": 1.57,
         "jitter_ms": null
       },
       {
         "t_end": 5.0,
-        "mbps": 0.0,
+        "mbps": 1.56,
         "jitter_ms": null
       },
       {
         "t_end": 6.0,
-        "mbps": 0.0,
+        "mbps": 2.09,
         "jitter_ms": null
       },
       {
         "t_end": 7.0,
-        "mbps": 0.0,
+        "mbps": 2.61,
         "jitter_ms": null
       },
       {
-        "t_end": 10.87,
-        "mbps": 0.0,
+        "t_end": 8.0,
+        "mbps": 3.65,
         "jitter_ms": null
       }
     ],
@@ -94,50 +94,50 @@
         "jitter_ms": null
       },
       {
-        "t_end": 10.87,
-        "mbps": 0.0,
+        "t_end": 8.0,
+        "mbps": 9.0,
         "jitter_ms": null
       }
     ],
     "iot": [
       {
         "t_end": 1.0,
-        "mbps": 4.67,
+        "mbps": 4.58,
         "jitter_ms": null
       },
       {
         "t_end": 2.0,
-        "mbps": 1.04,
-        "jitter_ms": null
-      },
-      {
-        "t_end": 3.0,
         "mbps": 1.56,
         "jitter_ms": null
       },
       {
-        "t_end": 4.0,
+        "t_end": 3.0,
         "mbps": 0.0,
+        "jitter_ms": null
+      },
+      {
+        "t_end": 4.0,
+        "mbps": 1.56,
         "jitter_ms": null
       },
       {
         "t_end": 5.0,
-        "mbps": 0.0,
+        "mbps": 1.56,
         "jitter_ms": null
       },
       {
         "t_end": 6.0,
-        "mbps": 0.0,
+        "mbps": 2.08,
         "jitter_ms": null
       },
       {
         "t_end": 7.0,
-        "mbps": 0.0,
+        "mbps": 2.61,
         "jitter_ms": null
       },
       {
-        "t_end": 10.87,
-        "mbps": 0.0,
+        "t_end": 8.0,
+        "mbps": 3.65,
         "jitter_ms": null
       }
     ]

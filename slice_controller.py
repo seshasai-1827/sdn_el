@@ -1,9 +1,9 @@
 """
 SDN-Based Dynamic QoS-Aware Network Slicing Controller (OpenFlow 1.3).
 Supports three modes for project evaluation:
-  - baseline : Standard forwarding without slice queues or dynamic rerouting
-  - static   : Slice classification + fixed path/queue policy, no dynamic rerouting
-  - dynamic  : Slice classification + stats polling + congestion-triggered rerouting
+- baseline : Standard forwarding without slice queues or dynamic rerouting
+- static   : Slice classification + fixed path/queue policy, no dynamic rerouting
+- dynamic  : Slice classification + stats polling + congestion-triggered rerouting
 """
 
 import os
@@ -12,7 +12,7 @@ from os_ken.base import app_manager
 from os_ken.controller import ofp_event
 from os_ken.controller.handler import CONFIG_DISPATCHER, MAIN_DISPATCHER, set_ev_cls
 from os_ken.lib import hub
-from os_ken.lib.packet import ethernet, ether_types, ipv4, tcp, udp
+from os_ken.lib.packet import arp, ethernet, ether_types, icmp, ipv4, packet, tcp, udp
 from os_ken.ofproto import ofproto_v1_3
 
 
@@ -36,7 +36,7 @@ class SliceQoSController(app_manager.OSKenApp):
         "10.0.1.3": 3,
     }
 
-    # Queue IDs (configured in Step 4 via ovs-vsctl / tc HTB; 0 = default/best-effort)
+    # Queue IDs configured via ovs-vsctl / tc HTB on trunk ports (0 = default/best-effort)
     SLICE_QUEUE = {
         "critical": 1,
         "video": 2,
@@ -54,7 +54,7 @@ class SliceQoSController(app_manager.OSKenApp):
         self.prev_tx_bytes = {}  # (dpid, port_no) -> (bytes, timestamp)
         self.path_a_congested = False
 
-        # Default path assignment per slice ("A" -> via s2, "B" -> via s3)
+        # Active path assignment per slice ("A" -> via s2 port 4, "B" -> via s3 port 5)
         self.slice_path = {
             "critical": "A",
             "video": "A",
@@ -81,28 +81,33 @@ class SliceQoSController(app_manager.OSKenApp):
         elif ev.state == "DEAD" and dp.id in self.datapaths:
             del self.datapaths[dp.id]
 
-    @set_ev_cls(ofp_event.EventOFPSwitchFeatures, CONFIG_DISPATCHER)
-    def switch_features_handler(self, ev):
-        dp = ev.msg.datapath
+    def _install_table_miss(self, dp):
         ofp = dp.ofproto
         parser = dp.ofproto_parser
-
-        # Table-miss flow entry -> send unknown packets to controller
         match = parser.OFPMatch()
         actions = [parser.OFPActionOutput(ofp.OFPP_CONTROLLER, ofp.OFPCML_NO_BUFFER)]
         self._add_flow(dp, priority=0, match=match, actions=actions)
 
-        # Install static transit rules on s2 and s3
-        if dp.id == 2:  # s2: port 1 <-> s1, port 2 <-> s4
-            self._add_flow(dp, priority=10, match=parser.OFPMatch(in_port=1),
-                           actions=[parser.OFPActionOutput(2)])
-            self._add_flow(dp, priority=10, match=parser.OFPMatch(in_port=2),
-                           actions=[parser.OFPActionOutput(1)])
-        elif dp.id == 3:  # s3: port 1 <-> s1, port 2 <-> s4
-            self._add_flow(dp, priority=10, match=parser.OFPMatch(in_port=1),
-                           actions=[parser.OFPActionOutput(2)])
-            self._add_flow(dp, priority=10, match=parser.OFPMatch(in_port=2),
-                           actions=[parser.OFPActionOutput(1)])
+    @set_ev_cls(ofp_event.EventOFPSwitchFeatures, CONFIG_DISPATCHER)
+    def switch_features_handler(self, ev):
+        dp = ev.msg.datapath
+        parser = dp.ofproto_parser
+
+        # Priority-0 table-miss flow entry -> send unknown packets to controller
+        self._install_table_miss(dp)
+
+        # Install static transit rules on core switches s2 and s3
+        if dp.id in (2, 3):
+            self._add_flow(
+                dp, priority=10,
+                match=parser.OFPMatch(in_port=1),
+                actions=[parser.OFPActionOutput(2)],
+            )
+            self._add_flow(
+                dp, priority=10,
+                match=parser.OFPMatch(in_port=2),
+                actions=[parser.OFPActionOutput(1)],
+            )
 
     def _add_flow(self, dp, priority, match, actions, idle_timeout=0, hard_timeout=0):
         ofp = dp.ofproto
@@ -118,29 +123,85 @@ class SliceQoSController(app_manager.OSKenApp):
         )
         dp.send_msg(mod)
 
-    def _classify_slice(self, src_ip, dst_ip, dst_port):
+    def _classify_slice(self, src_ip, dst_ip, src_port, dst_port, is_icmp=False):
+        """Classify BOTH forward traffic and reverse TCP ACKs / ICMP replies into slices."""
         if self.mode == "baseline":
             return "default"
-        if src_ip == "10.0.1.1" or dst_ip == "10.0.1.4" or dst_port == 5201:
+        if (
+            is_icmp
+            or src_ip in ("10.0.1.1", "10.0.1.4")
+            or dst_ip in ("10.0.1.1", "10.0.1.4")
+            or src_port == 5201
+            or dst_port == 5201
+        ):
             return "critical"
-        if src_ip == "10.0.1.2" or dst_ip == "10.0.1.5" or dst_port == 5202:
+        if (
+            src_ip in ("10.0.1.2", "10.0.1.5")
+            or dst_ip in ("10.0.1.2", "10.0.1.5")
+            or src_port == 5202
+            or dst_port == 5202
+        ):
             return "video"
-        if src_ip == "10.0.1.3" or dst_ip == "10.0.1.6" or dst_port == 5203:
+        if (
+            src_ip in ("10.0.1.3", "10.0.1.6")
+            or dst_ip in ("10.0.1.3", "10.0.1.6")
+            or src_port == 5203
+            or dst_port == 5203
+        ):
             return "iot"
         return "default"
 
-    def _queue_for_slice(self, slice_name):
+    def _queue_for_slice(self, slice_name, path):
         if self.mode == "baseline":
             return None
+        # When offloaded to uncontested Path B in dynamic mode, use queue 0 (full Path B capacity)
+        if self.mode == "dynamic" and path == "B":
+            return 0
         return self.SLICE_QUEUE.get(slice_name, 0)
 
-    def _egress_port_on_s1(self, slice_name):
-        path = self.slice_path.get(slice_name, "A") if self.mode == "dynamic" else "A"
-        return 4 if path == "A" else 5
+    def _path_for_slice(self, slice_name):
+        return self.slice_path.get(slice_name, "A") if self.mode == "dynamic" else "A"
 
-    def _ingress_port_on_s4(self, slice_name):
-        path = self.slice_path.get(slice_name, "A") if self.mode == "dynamic" else "A"
-        return 4 if path == "A" else 5
+    def _resolve_out_port(self, dp_id, in_port, dst_ip, path):
+        if dp_id == 1:
+            if dst_ip in self.HOST_IP_TO_PORT_S1:
+                return self.HOST_IP_TO_PORT_S1[dst_ip]
+            if in_port in (1, 2, 3):
+                return 4 if path == "A" else 5
+        elif dp_id == 4:
+            if dst_ip in self.HOST_IP_TO_PORT_S4:
+                return self.HOST_IP_TO_PORT_S4[dst_ip]
+            if in_port in (1, 2, 3):
+                return 4 if path == "A" else 5
+        return None
+
+    def _handle_arp(self, dp, msg, in_port, arp_pkt):
+        """Forward ARP explicitly via Path A without installing an in_port-only wildcard flow."""
+        ofp = dp.ofproto
+        parser = dp.ofproto_parser
+        target_ip = arp_pkt.dst_ip
+
+        out_port = self._resolve_out_port(dp.id, in_port, target_ip, path="A")
+        if out_port is None:
+            return
+
+        actions = [parser.OFPActionOutput(out_port)]
+        match = parser.OFPMatch(
+            in_port=in_port,
+            eth_type=ether_types.ETH_TYPE_ARP,
+            arp_tpa=target_ip,
+        )
+        self._add_flow(dp, priority=15, match=match, actions=actions, idle_timeout=30)
+
+        data = msg.data if msg.buffer_id == ofp.OFP_NO_BUFFER else None
+        out = parser.OFPPacketOut(
+            datapath=dp,
+            buffer_id=msg.buffer_id,
+            in_port=in_port,
+            actions=actions,
+            data=data,
+        )
+        dp.send_msg(out)
 
     @set_ev_cls(ofp_event.EventOFPPacketIn, MAIN_DISPATCHER)
     def _packet_in_handler(self, ev):
@@ -150,65 +211,69 @@ class SliceQoSController(app_manager.OSKenApp):
         parser = dp.ofproto_parser
         in_port = msg.match["in_port"]
 
-        pkt = ethernet.ethernet
-        eth = pkt
-        # Parse packet layers safely
-        from os_ken.lib.packet import packet
         p = packet.Packet(msg.data)
         eth_pkt = p.get_protocol(ethernet.ethernet)
         if not eth_pkt or eth_pkt.ethertype == ether_types.ETH_TYPE_LLDP:
             return
 
+        arp_pkt = p.get_protocol(arp.arp)
+        if arp_pkt:
+            self._handle_arp(dp, msg, in_port, arp_pkt)
+            return
+
         ip_pkt = p.get_protocol(ipv4.ipv4)
+        if not ip_pkt:
+            return
+
         tcp_pkt = p.get_protocol(tcp.tcp)
         udp_pkt = p.get_protocol(udp.udp)
+        icmp_pkt = p.get_protocol(icmp.icmp)
 
-        src_ip = ip_pkt.src if ip_pkt else None
-        dst_ip = ip_pkt.dst if ip_pkt else None
-        dst_port = None
-        if tcp_pkt:
-            dst_port = tcp_pkt.dst_port
-        elif udp_pkt:
-            dst_port = udp_pkt.dst_port
+        src_ip = ip_pkt.src
+        dst_ip = ip_pkt.dst
+        src_port = tcp_pkt.src_port if tcp_pkt else (udp_pkt.src_port if udp_pkt else None)
+        dst_port = tcp_pkt.dst_port if tcp_pkt else (udp_pkt.dst_port if udp_pkt else None)
 
-        slice_name = self._classify_slice(src_ip, dst_ip, dst_port)
-        queue_id = self._queue_for_slice(slice_name)
+        slice_name = self._classify_slice(
+            src_ip, dst_ip, src_port, dst_port, is_icmp=bool(icmp_pkt)
+        )
+        path = self._path_for_slice(slice_name)
+        queue_id = self._queue_for_slice(slice_name, path)
 
-        out_port = None
-        if dp.id == 1:  # s1
-            if dst_ip in self.HOST_IP_TO_PORT_S1:
-                out_port = self.HOST_IP_TO_PORT_S1[dst_ip]
-            elif in_port in (1, 2, 3):
-                out_port = self._egress_port_on_s1(slice_name)
-        elif dp.id == 4:  # s4
-            if dst_ip in self.HOST_IP_TO_PORT_S4:
-                out_port = self.HOST_IP_TO_PORT_S4[dst_ip]
-            elif in_port in (1, 2, 3):
-                out_port = self._ingress_port_on_s4(slice_name)
-
+        out_port = self._resolve_out_port(dp.id, in_port, dst_ip, path)
         if out_port is None:
             return
 
         actions = []
-        if queue_id is not None and queue_id > 0:
+        # CRITICAL FIX: Only apply OFPActionSetQueue on trunk ports (4 or 5) where HTB queues exist!
+        # Applying SetQueue on host-facing ports (1, 2, 3) with no QoS configured drops packets.
+        if queue_id is not None and queue_id > 0 and out_port in (4, 5):
             actions.append(parser.OFPActionSetQueue(queue_id))
         actions.append(parser.OFPActionOutput(out_port))
 
-        match_kwargs = {"in_port": in_port}
-        if ip_pkt:
-            match_kwargs["eth_type"] = ether_types.ETH_TYPE_IP
-            match_kwargs["ipv4_src"] = src_ip
-            match_kwargs["ipv4_dst"] = dst_ip
-            if tcp_pkt:
-                match_kwargs["ip_proto"] = 6
-                match_kwargs["tcp_dst"] = tcp_pkt.dst_port
-            elif udp_pkt:
-                match_kwargs["ip_proto"] = 17
-                match_kwargs["udp_dst"] = udp_pkt.dst_port
+        match_kwargs = {
+            "in_port": in_port,
+            "eth_type": ether_types.ETH_TYPE_IP,
+            "ipv4_src": src_ip,
+            "ipv4_dst": dst_ip,
+        }
+        if tcp_pkt:
+            match_kwargs["ip_proto"] = 6
+            match_kwargs["tcp_src"] = tcp_pkt.src_port
+            match_kwargs["tcp_dst"] = tcp_pkt.dst_port
+        elif udp_pkt:
+            match_kwargs["ip_proto"] = 17
+            match_kwargs["udp_src"] = udp_pkt.src_port
+            match_kwargs["udp_dst"] = udp_pkt.dst_port
+        elif icmp_pkt:
+            match_kwargs["ip_proto"] = 1
 
         match = parser.OFPMatch(**match_kwargs)
-        # Short idle_timeout so dynamic path updates take effect quickly
-        self._add_flow(dp, priority=20, match=match, actions=actions, idle_timeout=5, hard_timeout=15)
+
+        # Critical flows stay at priority=30 (never deleted on reroute);
+        # Video & IoT use priority=20 so they can be cleanly rerouted.
+        flow_priority = 30 if slice_name == "critical" else 20
+        self._add_flow(dp, priority=flow_priority, match=match, actions=actions, idle_timeout=15)
 
         data = msg.data if msg.buffer_id == ofp.OFP_NO_BUFFER else None
         out = parser.OFPPacketOut(
@@ -239,7 +304,7 @@ class SliceQoSController(app_manager.OSKenApp):
 
         for stat in ev.msg.body:
             port_no = stat.port_no
-            if port_no > 0xFFFFFF00:  # ignore special OFPP_* ports
+            if port_no > 0xFFFFFF00:
                 continue
             key = (dp.id, port_no)
             if key in self.prev_tx_bytes:
@@ -265,7 +330,6 @@ class SliceQoSController(app_manager.OSKenApp):
     def _evaluate_congestion(self, util):
         if util >= self.congest_threshold and not self.path_a_congested:
             self.path_a_congested = True
-            # Keep Critical on low-latency Path A if possible, or reroute Video & IoT to Path B
             self.slice_path["video"] = "B"
             self.slice_path["iot"] = "B"
             self.logger.warning(
@@ -273,7 +337,7 @@ class SliceQoSController(app_manager.OSKenApp):
                 util * 100.0,
                 self.congest_threshold * 100.0,
             )
-            self._clear_dynamic_flows_on_s1()
+            self._clear_reroutable_flows()
         elif util < (self.congest_threshold * 0.5) and self.path_a_congested:
             self.path_a_congested = False
             self.slice_path["video"] = "A"
@@ -282,21 +346,41 @@ class SliceQoSController(app_manager.OSKenApp):
                 "Path A relieved (util=%.1f%%). Restoring default slice paths.",
                 util * 100.0,
             )
-            self._clear_dynamic_flows_on_s1()
+            self._clear_reroutable_flows()
 
-    def _clear_dynamic_flows_on_s1(self):
-        dp = self.datapaths.get(1)
-        if not dp:
-            return
-        ofp = dp.ofproto
-        parser = dp.ofproto_parser
-        # Remove priority=20 flows on s1 so next packets re-evaluate path selection
-        mod = parser.OFPFlowMod(
-            datapath=dp,
-            command=ofp.OFPFC_DELETE,
-            out_port=ofp.OFPP_ANY,
-            out_group=ofp.OFPG_ANY,
-            priority=20,
-            match=parser.OFPMatch(),
-        )
-        dp.send_msg(mod)
+    def _clear_reroutable_flows(self):
+        """
+        Delete ONLY Video & IoT flows on s1 and s4 while preserving the priority-0
+        table-miss rule and priority-30 Critical slice flows.
+        """
+        for dpid in (1, 4):
+            dp = self.datapaths.get(dpid)
+            if not dp:
+                continue
+            ofp = dp.ofproto
+            parser = dp.ofproto_parser
+
+            # Match only Video (10.0.1.2 <-> 10.0.1.5) and IoT (10.0.1.3 <-> 10.0.1.6) IPv4 flows
+            reroutable_pairs = [
+                ("10.0.1.2", "10.0.1.5"),
+                ("10.0.1.5", "10.0.1.2"),
+                ("10.0.1.3", "10.0.1.6"),
+                ("10.0.1.6", "10.0.1.3"),
+            ]
+            for src_ip, dst_ip in reroutable_pairs:
+                match = parser.OFPMatch(
+                    eth_type=ether_types.ETH_TYPE_IP,
+                    ipv4_src=src_ip,
+                    ipv4_dst=dst_ip,
+                )
+                mod = parser.OFPFlowMod(
+                    datapath=dp,
+                    command=ofp.OFPFC_DELETE,
+                    out_port=ofp.OFPP_ANY,
+                    out_group=ofp.OFPG_ANY,
+                    match=match,
+                )
+                dp.send_msg(mod)
+
+            # Safety guarantee: ensure priority-0 table-miss rule is always present
+            self._install_table_miss(dp)

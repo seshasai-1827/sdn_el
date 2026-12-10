@@ -3,6 +3,7 @@
 
 import argparse
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -23,7 +24,7 @@ def run_cmd(cmd, check: bool = True):
     return res
 
 
-def setup_qos_queues(port: str):
+def setup_qos_queues(port: str = "s1-eth4"):
     run_cmd(["ovs-vsctl", "--if-exists", "clear", "Port", port, "qos"], check=False)
     cmd = [
         "ovs-vsctl",
@@ -40,7 +41,7 @@ def setup_qos_queues(port: str):
 def main():
     parser = argparse.ArgumentParser(description="Run slice traffic & collect stats automatically")
     parser.add_argument("--mode", required=True, choices=["baseline", "static", "dynamic"])
-    parser.add_argument("--path", default="B", choices=["A", "B"], help="Path to observe/configure QoS on (default: B)")
+    parser.add_argument("--path", default="A", choices=["A", "B"], help="Path to observe (default: A)")
     parser.add_argument("--ctrl-ip", default="127.0.0.1")
     parser.add_argument("--ctrl-port", type=int, default=6633)
     parser.add_argument("--bw-a", type=float, default=10.0)
@@ -48,7 +49,7 @@ def main():
     parser.add_argument("--duration", type=int, default=8)
     parser.add_argument("--out-dir", default="/tmp")
     parser.add_argument("--save-data", default="", help="Optional output data path (default: <mode>_results.json)")
-    parser.add_argument("--plot-out", default="", help="Optional output plot path (default: <mode>_plot.png)")
+    parser.add_argument("--plot-out", default="", help="Optional output plot base path (default: <mode>_plot.png)")
     args = parser.parse_args()
 
     observed_port = PATH_PORTS[args.path]
@@ -100,8 +101,9 @@ def main():
     )
 
     time.sleep(2.0)
+    # Attach HTB queues to bottleneck s1-eth4 so Queue 1 protects Critical traffic
     if args.mode != "baseline":
-        setup_qos_queues(observed_port)
+        setup_qos_queues("s1-eth4")
 
     mn_proc.communicate(input=mn_script.read_text())
 
@@ -127,8 +129,11 @@ def main():
     save_path = args.save_data or f"{args.mode}_results.json"
     plot_path = args.plot_out or f"{args.mode}_plot.png"
 
+    venv_python = Path("/home/storm1827/ryu-venv/bin/python")
+    py_exec = str(venv_python) if venv_python.exists() else sys.executable
+
     plot_cmd = [
-        "/home/storm1827/ryu-venv/bin/python",
+        py_exec,
         "/home/storm1827/sdn-slicing/plot_stats.py",
         "--mode",
         args.mode,
